@@ -253,7 +253,7 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
     if (begransad(`gift:${u.id}`, 20, 3_600_000) || begransad(`gift-ip:${ip(req)}`, 60, 3_600_000)) throw fel(429, 'För många försök. Vänta en stund.');
     const mottagare = hittaKonto(email);
     if (!mottagare) throw fel(404, 'Det finns inget AdRaze-konto med den mejladressen. Be mottagaren skapa ett konto först.');
-    const belopp = man === 12 ? 79900 : man * 7900;   // ett år = årspriset 799 kr
+    const belopp = man * 7900;
     const pi = await stripe('POST', 'payment_intents', {
       amount: String(belopp), currency: 'sek', 'payment_method_types[0]': 'card', description: `AdRaze Pro, gåva ${man} mån`,
       'metadata[app]': 'adraze-gift', 'metadata[till_user]': String(mottagare.id), 'metadata[till_email]': mottagare.email,
