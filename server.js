@@ -113,8 +113,7 @@ function checkPass(p, stored) {
 const DUMMY = hashPass(crypto.randomBytes(8).toString('hex'));
 
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,}$/i;
-// Interna adresser för Säkerkoll-konton (sakerkoll.js) går aldrig att skriva in: de blir tomma här
-const normEmail = (e) => { const v = typeof e === 'string' ? e.trim().toLowerCase() : ''; return v.endsWith('@konto.sakerkoll.invalid') ? '' : v; };
+const normEmail = (e) => (typeof e === 'string' ? e.trim().toLowerCase() : '');
 const passFel = (p) => (typeof p !== 'string' || p.length < 8 || p.length > 200 ? 'Lösenordet måste vara minst 8 tecken.' : null);
 
 const traffar = new Map();
@@ -164,9 +163,6 @@ function taMejlKvot(klass) {
   return true;
 }
 async function skickaMejl(till, amne, html, text, svaraTill, klass = 'drift') {
-  // Konton utan mejl (Säkerkoll-nummer, interna .invalid-adresser) får aldrig mejl
-  // (MAIL_LOGG=1 loggar dem som vanligt, så att testkonton på .invalid fungerar i test)
-  if (/\.invalid$/i.test(String(till || '').trim()) && process.env.MAIL_LOGG !== '1') { console.log('[mejl hoppat över] intern adress'); return false; }
   if (!taMejlKvot(klass)) { console.error(`Mejltaket nått för i dag (${klass})`); return false; }
   // MAIL_LOGG=1: skriv mejlet i loggen i stället för att skicka (för test utan riktiga utskick)
   if (process.env.MAIL_LOGG === '1' || !BREVO_KEY) { console.log('[mejl loggat]', till, amne); return process.env.MAIL_LOGG === '1'; }
@@ -388,16 +384,8 @@ rutt.max = (p, n) => { kroppMax[p] = n; };
 // Bara bokstäver, mellanslag, bindestreck och apostrof; högst 40 tecken
 const rensaNamn = (n) => String(n || '').normalize('NFC').replace(/[^\p{L}\p{M} '’-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
 // Pro gäller om prenumerationen eller en inlöst gåva (egen kolumn) räcker, det senaste av datumen
-// Säkerkoll-Pro (sk_pro_until, läses från sakerkoll-api för kopplade konton) räknas också: det senaste datumet gäller
-const proTillMs = (u) => Math.max(Number(u.pro_until) || 0, Number(u.pro_gift_until) || 0, Number(u.sk_pro_until) || 0);
-// Varifrån Pro kommer just nu: 'adraze' (prenumeration här), 'gava', 'sakerkoll' eller null
-const proKalla = (u) => {
-  const a = Number(u.pro_until) || 0, g = Number(u.pro_gift_until) || 0, s = Number(u.sk_pro_until) || 0, m = Math.max(a, g, s);
-  if (m <= now()) return null;
-  return m === a ? 'adraze' : m === g ? 'gava' : 'sakerkoll';
-};
-const mig = (u) => ({ email: u.typ === 'sakerkoll' ? null : u.email, namn: u.namn || '', avatar: u.avatar || null, google: !!u.google_sub, losenord: !!u.pass, skapad: u.created_at, pro: proTillMs(u) > now(), proTill: proTillMs(u) || null,
-  typ: u.typ || 'mejl', proKalla: proKalla(u), sakerkoll: u.sk_link ? { kopplad: true, anvandarnamn: u.sk_namn || null, last4: u.sk_last4 || null } : null });
+const proTillMs = (u) => Math.max(Number(u.pro_until) || 0, Number(u.pro_gift_until) || 0);
+const mig = (u) => ({ email: u.email, namn: u.namn || '', avatar: u.avatar || null, google: !!u.google_sub, losenord: !!u.pass, skapad: u.created_at, pro: proTillMs(u) > now(), proTill: proTillMs(u) || null });
 
 rutt('GET', '/health', () => ({}));
 rutt('GET', '/auth/config', () => ({ googleClientId: GOOGLE_CLIENT_ID || null }));
@@ -567,9 +555,7 @@ rutt('POST', '/me/delete', async (req, res, b) => {
   const u = kravInloggad(req);
   // Lösenordskonto: kräv lösenordet. Konto utan lösenord (Google): kräv en färsk Google-credential eller en mejlad kod,
   // så att en stulen eller lånad session inte räcker för att radera kontot för gott.
-  if (u.typ === 'sakerkoll') {
-    await sk.kravSammaKonto(u, b, req);   // konto utan lösenord och mejl: kontonumret igen
-  } else if (u.pass) {
+  if (u.pass) {
     if (!checkPass(typeof b.password === 'string' ? b.password : '', u.pass)) throw fel(401, 'Fel lösenord.');
   } else if (u.google_sub && typeof b.credential === 'string') {
     const g = await verifieraGoogle(b.credential);
@@ -579,7 +565,6 @@ rutt('POST', '/me/delete', async (req, res, b) => {
     krav(anvandKod(u.email, 'delete', b.code));
   }
   await pro.avslutaVidRadering(u);   // Pro i Stripe avslutas först, annars debiteras kunden vidare efter raderingen
-  if (u.sk_link) await sk.pushaPro(u, true);   // Pro köpt här ska inte leva kvar på Säkerkoll-kontot
   // Supportärenden (även de som skickats från adressen utan inloggning) raderas med kontot; meddelandena följer med
   // (CASCADE) och synk tas av en trigger i synk.js
   db.exec('BEGIN IMMEDIATE');
@@ -887,8 +872,6 @@ rutt('POST', '/barn/las-bort', (req, res, b) => {
 // Föräldern
 rutt('POST', '/familj/barn', (req, res, b) => {
   const u = kravInloggad(req);
-  // Barnets inloggning kräver en kod som mejlas till föräldern: går inte utan mejladress
-  if (u.typ === 'sakerkoll') throw fel(400, 'Familj kräver ett konto med mejladress. Logga in med mejl för att lägga till barn.');
   if (q('SELECT COUNT(*) AS n FROM barn WHERE foralder_id=?').get(u.id).n >= BARN_MAX) throw fel(429, `Högst ${BARN_MAX} barn per konto.`);
   const namn = rensaNamn(b.namn), alder = parseInt(b.alder, 10);
   if (!namn || !(alder >= 1 && alder <= 20)) throw fel(400, 'Fyll i namn och ålder (1–20).');
@@ -1035,10 +1018,8 @@ require('./chatt.js')({ rutt, q, db, fel, kravInloggad, barnInloggad, nyttKonto,
 // Temagalleriet: delade teman med topplista – se galleri.js (efter chatten: skaparens namn är användarnamnet där)
 require('./galleri.js')({ rutt, q, db, fel, inloggad, kravInloggad, barnInloggad, begransad, now, sha, ipAv, crypto });
 
-// Säkerkoll-konton: inloggning med kontonummer, koppling och gemensam Pro – se sakerkoll.js
-const sk = require('./sakerkoll.js')({ rutt, q, db, fel, kravInloggad, loggaIn, nyttKonto, begransad, now, sha, ipAv, crypto, mig });
 // AdRaze Pro (Stripe-prenumeration) och Falk, AI-assistenten i webbläsaren – se pro.js
-const pro = require('./pro.js')({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk });
+const pro = require('./pro.js')({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv });
 // Supportärenden (support.adraze.app) – se support.js
 require('./support.js')({ rutt, q, db, fel, inloggad, kravInloggad, begransad, now, sha, ipAv, crypto, skickaMejl, mejlLayout, mejlText, esc, normEmail, EMAIL_RE });
 require('./synk.js')({ rutt, q, db, fel, kravInloggad, begransad, now });

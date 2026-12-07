@@ -5,7 +5,7 @@
 const webb = require('./webb.js');
 const fs = require('node:fs'), path = require('node:path');
 
-module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) => {
+module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv }) => {
   const ip = (req) => (ipAv ? ipAv(req) : 'okand');
   const KEY = process.env.STRIPE_SECRET_KEY || '';
   const PK = process.env.STRIPE_PUBLISHABLE_KEY || '';
@@ -77,11 +77,9 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
     if (!q(`SELECT 1 FROM pragma_table_info('users') WHERE name='${kol}'`).get()) db.exec(`ALTER TABLE users ADD COLUMN ${kol} ${typ}`);
   }
 
-  // Säkerkoll Pro (2026-12-07): en Pro för webbplats, app, webbläsare och annonsblockerare, samma Stripe-priser som
-  // sakerkoll-api. Nya köp använder dem; befintliga prenumerationer på adraze_pro_* löper vidare som de är.
   const PLANER = {
-    pro_month: { lookup: 'sakerkoll_pro_month', belopp: 7900, intervall: 'month' },
-    pro_year: { lookup: 'sakerkoll_pro_year', belopp: 79900, intervall: 'year' },
+    pro_month: { lookup: 'adraze_pro_month', belopp: 7900, intervall: 'month' },
+    pro_year: { lookup: 'adraze_pro_year', belopp: 109000, intervall: 'year' },
   };
 
   // Låst API-version: prenumerationen har current_period_end och fakturan payment_intent.
@@ -101,25 +99,20 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
   async function prisFor(plan) {
     const p = PLANER[plan];
     if (prisCache[plan]) return prisCache[plan];
-    const finns = await stripe('GET', `prices?active=true&lookup_keys[]=sakerkoll_pro_month&lookup_keys[]=sakerkoll_pro_year`);
-    let pris = (finns.data || []).find((x) => x.lookup_key === p.lookup);
+    const finns = await stripe('GET', `prices?active=true&lookup_keys[]=${p.lookup}`);
+    let pris = finns.data?.[0];
     if (!pris) {
-      // Bara om priset tagits bort: skapa det på samma produkt ("Säkerkoll Pro") som det andra priset
-      const annat = (finns.data || [])[0];
       pris = await stripe('POST', 'prices', {
-        currency: 'sek', unit_amount: String(p.belopp), 'recurring[interval]': p.intervall, lookup_key: p.lookup, 'metadata[app]': 'sakerkoll',
-        ...(annat ? { product: typeof annat.product === 'string' ? annat.product : annat.product.id } : { 'product_data[name]': 'Säkerkoll Pro', 'product_data[metadata][app]': 'sakerkoll' }),
+        currency: 'sek', unit_amount: String(p.belopp), 'recurring[interval]': p.intervall, lookup_key: p.lookup,
+        'product_data[name]': 'AdRaze Pro', 'metadata[app]': 'adraze',
       });
     }
     return (prisCache[plan] = pris);
   }
 
-  // Pro gäller om prenumerationen, en inlöst gåva (egen kolumn) eller Säkerkoll-Pro (kopplat kontonummer) räcker:
-  // det senaste av datumen. egenProTill = bara det som köpts här (det skickas till Säkerkoll).
-  const egenProTill = (u) => Math.max(Number(u.pro_until) || 0, Number(u.pro_gift_until) || 0);
-  const proTill = (u) => Math.max(egenProTill(u), Number(u.sk_pro_until) || 0);
+  // Pro gäller om prenumerationen ELLER en inlöst gåva (egen kolumn) räcker, det senaste av de två datumen
+  const proTill = (u) => Math.max(Number(u.pro_until) || 0, Number(u.pro_gift_until) || 0);
   const arPro = (u) => proTill(u) > now();
-  const viaSakerkoll = (u) => (Number(u.sk_pro_until) || 0) > now() && (Number(u.sk_pro_until) || 0) >= egenProTill(u);
 
   // Black Friday: 20 procent på första månaden (gäller bara månadsplanen, fram till kampanjens slut).
   const BF_SLUT = Date.parse('2026-12-03T00:00:00Z');
@@ -137,7 +130,7 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
   db.exec('CREATE TABLE IF NOT EXISTS pro_gaver(pi TEXT PRIMARY KEY, redeemed INTEGER NOT NULL, gett_av INTEGER, till_email TEXT, manader INTEGER)');
   const GAVA_MAN = { 1: 1, 12: 12 };   // tillåtna gåvoperioder (månader)
   const laggManader = (frMs, man) => { const d = new Date(frMs); d.setUTCMonth(d.getUTCMonth() + man); return d.getTime(); };
-  const hittaKonto = (email) => q("SELECT * FROM users WHERE lower(email)=lower(?) AND COALESCE(typ,'mejl')<>'sakerkoll'").get(String(email || '').trim());
+  const hittaKonto = (email) => q('SELECT * FROM users WHERE lower(email)=lower(?)').get(String(email || '').trim());
 
   // En väntande kundskapning per användare, så att två samtidiga anrop inte skapar två Stripe-kunder (dubbeldebitering)
   const kundPagar = new Map();
@@ -147,7 +140,7 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
     const p = (async () => {
       const r = q('SELECT stripe_customer FROM users WHERE id=?').get(u.id);
       if (r?.stripe_customer) return r.stripe_customer;
-      const k = await stripe('POST', 'customers', { ...(u.typ === 'sakerkoll' ? {} : { email: u.email }), 'metadata[adraze_user]': String(u.id) });
+      const k = await stripe('POST', 'customers', { email: u.email, 'metadata[adraze_user]': String(u.id) });
       q('UPDATE users SET stripe_customer=? WHERE id=?').run(k.id, u.id);
       return k.id;
     })();
@@ -167,15 +160,13 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
     // Skriv inte över en redan aktiv prenumeration med en annan som inte är aktiv (annars kan en död prenumeration ta över kontot)
     if (!aktiv && u.pro_sub && u.pro_sub !== s.id && u.pro_until && u.pro_until > now()) return { aktiv: false, tills: u.pro_until, slutar: false };
     q('UPDATE users SET pro_sub=?, pro_until=? WHERE id=?').run(s.id, tills, u.id);
-    if (u.sk_link && sk) sk.pushaProId(u.id).catch(() => {});   // kopplat Säkerkoll-konto: Pro gäller även där
     return { aktiv, tills, slutar: !!s.cancel_at_period_end };
   }
 
   // Anropas från GET /me, /pro/status och Falk. Utgången period: kolla om Stripe förnyat den (var 10:e minut).
   // Aktiv period: kolla ändå var 30:e minut, så att uppsägning, återbetalning och tvist slår igenom direkt.
   const senastKoll = new Map();
-  async function uppdatera(u, tvingaSk) {
-    if (u.sk_link && sk) u = await sk.hamtaPro(u, tvingaSk);   // Säkerkoll-Pro (eget tak för hur ofta)
+  async function uppdatera(u) {
     if (!KEY || !u.pro_sub) return u;
     if (now() - (senastKoll.get(u.id) || 0) < (arPro(u) ? 1_800_000 : 600_000)) return u;
     senastKoll.set(u.id, now());
@@ -184,10 +175,8 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
   }
 
   rutt('POST', '/pro/intent', async (req, res, b) => {
-    let u = kravInloggad(req);
+    const u = kravInloggad(req);
     if (!KEY || !PK) throw fel(503, 'Betalning är inte igång just nu.');
-    if (u.sk_link && sk) u = await sk.hamtaPro(u, true);   // färskt Säkerkoll-läge: köpt på webbplatsen nyss?
-    if (viaSakerkoll(u)) throw Object.assign(fel(409, 'Du har redan Pro via Säkerkoll.'), { kropp: { ok: false, error: 'already_pro', kalla: 'sakerkoll', message: 'Du har redan Säkerkoll Pro via ditt kontonummer.' } });
     if (arPro(u)) throw Object.assign(fel(409, 'Du har redan Pro.'), { kropp: { ok: false, error: 'already_pro', message: 'Du har redan Pro på det här kontot.' } });
     if (!PLANER[b.plan]) throw fel(400, 'Okänd plan.');
     if (begransad(`pro:${u.id}`, 20, 3_600_000)) throw fel(429, 'För många försök. Vänta en stund.');
@@ -290,7 +279,6 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
       q('UPDATE users SET pro_gift_until=? WHERE id=?').run(until, mottagare.id);
       db.exec('COMMIT');
     } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-    if (mottagare.sk_link && sk) sk.pushaProId(mottagare.id).catch(() => {});
     return { klar: true, till: mottagare.email, namn: mottagare.namn || '', manader: man };
   });
 
@@ -312,8 +300,7 @@ module.exports = ({ rutt, q, db, fel, kravInloggad, begransad, now, ipAv, sk }) 
   rutt('GET', '/pro/status', async (req) => {
     const u = await uppdatera(kravInloggad(req));
     if (begransad(`pro-status:${u.id}`, 20, 600_000)) throw fel(429, 'För många försök. Vänta en stund.');
-    const svar = { pro: arPro(u), until: u.pro_until || null, prenumeration: null,
-      kalla: !arPro(u) ? null : viaSakerkoll(u) ? 'sakerkoll' : (Number(u.pro_until) || 0) >= (Number(u.pro_gift_until) || 0) ? 'adraze' : 'gava', sakerkollTill: Number(u.sk_pro_until) || null };
+    const svar = { pro: arPro(u), until: u.pro_until || null, prenumeration: null };
     if (KEY && u.pro_sub) {
       try {
         const s = await stripe('GET', `subscriptions/${encodeURIComponent(u.pro_sub)}`);
